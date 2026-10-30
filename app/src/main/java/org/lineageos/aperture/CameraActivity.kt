@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
@@ -230,7 +231,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val mainLayout by lazy { findViewById<ConstraintLayout>(R.id.mainLayout) }
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
-    private val primaryBarLayout by lazy { findViewById<ConstraintLayout>(R.id.primaryBarLayout) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
     private val screenFlashView by lazy { findViewById<ScreenFlashView>(R.id.screenFlashView) }
     private val secondaryBottomBarLayout by lazy { findViewById<ConstraintLayout>(R.id.secondaryBottomBarLayout) }
@@ -693,8 +693,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
             cameraModeSelectorLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
                 bottomMargin = insets.bottom
-                leftMargin = insets.left
-                rightMargin = insets.right
+            }
+
+            proButton.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                marginStart = 40.px + insets.left
+            }
+
+            flashButton.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                marginEnd = 40.px + insets.right
+            }
+
+            galleryButtonCardView.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                marginStart = 32.px + insets.left
+            }
+
+            flipCameraButton.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                marginEnd = 32.px + insets.right
             }
 
             capturePreviewLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
@@ -950,9 +964,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             // Update secondary bottom bar buttons
             secondaryBottomBarLayout.isInvisible = cameraMode == CameraMode.QR
 
-            // Update primary bar buttons
-            primaryBarLayout.isInvisible = cameraMode == CameraMode.QR
-
             // Update Google Lens button
             googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
 
@@ -961,10 +972,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Observe single capture mode
         viewModel.inSingleCaptureMode.observe(this) {
-            val inSingleCaptureMode = it ?: return@observe
-
             // Update primary bar buttons
-            galleryButtonCardView.isInvisible = inSingleCaptureMode
+            updatePrimaryBarButtons()
         }
 
         // Observe camera state
@@ -1186,6 +1195,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Request camera permissions
         permissionsGatedCallbackOnStart.runAfterPermissionsCheck()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateViewFinderLayout()
     }
 
     override fun onResume() {
@@ -1445,6 +1459,26 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun canRestartCamera() = cameraState == CameraState.IDLE && !countDownView.isVisible
 
     /**
+     * Top-align 4:3 photos by sizing the viewfinder itself, so its overlays
+     * and CameraX focus coordinates continue to use the same bounds.
+     */
+    private fun updateViewFinderLayout() {
+        viewFinder.updateLayoutParams<ConstraintLayout.LayoutParams> {
+            dimensionRatio = if (cameraMode == CameraMode.PHOTO &&
+                photoAspectRatio == AspectRatio.RATIO_4_3
+            ) {
+                if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                    "4:3"
+                } else {
+                    "3:4"
+                }
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
      * Rebind cameraProvider use cases
      */
     private fun bindCameraUseCases() {
@@ -1454,6 +1488,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Unbind previous use cases
         cameraController.unbind()
+
+        updateViewFinderLayout()
 
         cameraState = CameraState.IDLE
 
@@ -1897,8 +1933,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
             // Hide the button if the only available mode is off,
             // we want the user to know if any other mode is being used
-            flashButton.isVisible =
-                supportedFlashModes.size != 1 || supportedFlashModes.first() != FlashMode.OFF
+            // Keep the lens selector's position stable when flash is unavailable.
+            flashButton.isInvisible =
+                supportedFlashModes.size == 1 && supportedFlashModes.first() == FlashMode.OFF
             flashButton.isEnabled =
                 cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO
             effectButton.isVisible = cameraMode == CameraMode.PHOTO &&
@@ -1923,6 +1960,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         runOnUiThread {
             val cameraMode = viewModel.cameraMode.value ?: return@runOnUiThread
             val cameraState = viewModel.cameraState.value ?: return@runOnUiThread
+            val inSingleCaptureMode = viewModel.inSingleCaptureMode.value ?: return@runOnUiThread
+
+            // Gallery is no longer inside the shutter row hidden in Scan mode.
+            galleryButtonCardView.isInvisible = cameraMode == CameraMode.QR || inSingleCaptureMode
 
             flipCameraButton.isInvisible =
                 cameraMode == CameraMode.QR || cameraState.isRecordingVideo
