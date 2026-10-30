@@ -13,15 +13,17 @@
     android:keepScreenOn="true"
     tools:context=".CameraActivity">
 
+    <!-- Let the controls overlay the preview on compact screens. -->
     <androidx.camera.view.PreviewView
         android:id="@+id/viewFinder"
         android:layout_width="0dp"
         android:layout_height="0dp"
         android:soundEffectsEnabled="false"
-        app:layout_constraintBottom_toTopOf="@+id/secondaryBottomBarLayout"
+        app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintVertical_bias="0"
         app:scaleType="fitCenter" />
 
     <org.lineageos.aperture.ui.PreviewBlurView
@@ -92,7 +94,7 @@
         android:layout_width="250dp"
         android:layout_height="32dp"
         android:visibility="gone"
-        app:layout_constraintBottom_toBottomOf="@+id/viewFinder"
+        app:layout_constraintBottom_toTopOf="@+id/secondaryBottomBarLayout"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:thumbColor="@android:color/white"
@@ -117,6 +119,19 @@
         app:trackColorGradientCenter="#636363"
         app:trackColorGradientEnd="#242424"
         app:trackColorGradientStart="#8d9299" />
+
+    <!-- Draw behind the controls without intercepting preview gestures. -->
+    <View
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@drawable/camera_controls_scrim"
+        android:clickable="false"
+        android:focusable="false"
+        android:importantForAccessibility="no"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="@+id/secondaryBottomBarLayout" />
 
     <HorizontalScrollView
         android:id="@+id/secondaryTopBarLayout"
@@ -207,20 +222,15 @@
 
     </HorizontalScrollView>
 
+    <!-- One control row; the shutter stays centred independently of the lens selector. -->
     <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/secondaryBottomBarLayout"
         android:layout_width="0dp"
-        android:layout_height="72dp"
-        app:layout_constraintBottom_toTopOf="@+id/primaryBarLayout"
+        android:layout_height="wrap_content"
+        android:paddingBottom="14dp"
+        app:layout_constraintBottom_toTopOf="@+id/cameraModeSelectorLayout"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
-
-        <com.google.android.material.divider.MaterialDivider
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toEndOf="parent"
-            app:layout_constraintStart_toStartOf="parent" />
 
         <ImageButton
             android:id="@+id/proButton"
@@ -232,36 +242,6 @@
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toTopOf="parent"
             app:srcCompat="@drawable/ic_pro_button" />
-
-        <org.lineageos.aperture.ui.LensSelectorLayout
-            android:id="@+id/lensSelectorLayout"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toEndOf="parent"
-            app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toTopOf="parent" />
-
-        <ImageButton
-            android:id="@+id/flashButton"
-            style="@style/Theme.Aperture.Camera.SecondaryBottomBarButton"
-            android:layout_marginEnd="40dp"
-            android:contentDescription="@string/flash_button_description"
-            app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toEndOf="parent"
-            app:layout_constraintTop_toTopOf="parent"
-            app:srcCompat="@drawable/ic_flash_off" />
-    </androidx.constraintlayout.widget.ConstraintLayout>
-
-    <androidx.constraintlayout.widget.ConstraintLayout
-        android:id="@+id/primaryBarLayout"
-        android:layout_width="0dp"
-        android:layout_height="wrap_content"
-        android:paddingTop="16dp"
-        app:layout_constraintBottom_toTopOf="@+id/cameraModeSelectorLayout"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent">
 
         <ImageButton
             android:id="@+id/shutterButton"
@@ -276,69 +256,26 @@
             app:layout_constraintRight_toRightOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
 
-        <androidx.cardview.widget.CardView
-            android:id="@+id/galleryButtonCardView"
-            android:layout_width="60dp"
-            android:layout_height="60dp"
-            android:layout_gravity="center"
-            android:layout_marginStart="32dp"
-            android:backgroundTint="?colorSecondaryContainer"
-            android:scaleType="fitXY"
-            app:cardCornerRadius="8dp"
-            app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toTopOf="parent">
-
-            <FrameLayout
-                android:layout_width="match_parent"
-                android:layout_height="match_parent">
-
-                <ImageView
-                    android:id="@+id/galleryButtonIconImageView"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:contentDescription="@string/gallery_button_description"
-                    android:scaleX="0.50"
-                    android:scaleY="0.50"
-                    app:tint="?attr/colorOnSecondaryContainer" />
-
-                <ImageView
-                    android:id="@+id/galleryButtonPreviewImageView"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:contentDescription="@string/gallery_button_description"
-                    android:scaleType="centerCrop"
-                    android:visibility="gone" />
-
-            </FrameLayout>
-
-        </androidx.cardview.widget.CardView>
+        <org.lineageos.aperture.ui.LensSelectorLayout
+            android:id="@+id/lensSelectorLayout"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            app:layout_constrainedWidth="true"
+            app:layout_constraintBottom_toBottomOf="@+id/shutterButton"
+            app:layout_constraintEnd_toStartOf="@+id/flashButton"
+            app:layout_constraintStart_toEndOf="@+id/shutterButton"
+            app:layout_constraintTop_toTopOf="@+id/shutterButton" />
 
         <ImageButton
-            android:id="@+id/flipCameraButton"
-            android:layout_width="60dp"
-            android:layout_height="60dp"
-            android:layout_marginEnd="32dp"
-            android:background="@null"
-            android:contentDescription="@string/flip_camera_button_description"
-            android:scaleType="center"
-            android:src="@drawable/ic_flip_camera"
+            android:id="@+id/flashButton"
+            style="@style/Theme.Aperture.Camera.SecondaryBottomBarButton"
+            android:layout_marginEnd="40dp"
+            android:contentDescription="@string/flash_button_description"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
-            app:layout_constraintTop_toTopOf="parent" />
-
-        <ImageButton
-            android:id="@+id/videoRecordingStateButton"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:background="@null"
-            android:contentDescription="@string/video_recording_state_button_description"
-            android:src="@drawable/avd_video_recording_pause"
-            android:visibility="gone"
-            app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toEndOf="@+id/flipCameraButton"
-            app:layout_constraintStart_toStartOf="@+id/flipCameraButton"
-            app:layout_constraintTop_toTopOf="parent" />
+            app:layout_constraintTop_toTopOf="parent"
+            app:srcCompat="@drawable/ic_flash_off" />
     </androidx.constraintlayout.widget.ConstraintLayout>
 
     <ImageButton
@@ -354,13 +291,78 @@
         app:layout_constraintBottom_toTopOf="@+id/cameraModeSelectorLayout"
         app:layout_constraintStart_toStartOf="parent" />
 
+    <!-- Keep gallery and camera switching alongside the bottom mode selector. -->
+    <androidx.cardview.widget.CardView
+        android:id="@+id/galleryButtonCardView"
+        android:layout_width="60dp"
+        android:layout_height="60dp"
+        android:layout_gravity="center"
+        android:layout_marginStart="32dp"
+        android:backgroundTint="?colorSecondaryContainer"
+        android:scaleType="fitXY"
+        app:cardCornerRadius="8dp"
+        app:layout_constraintBottom_toBottomOf="@+id/cameraModeSelectorLayout"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="@+id/cameraModeSelectorLayout">
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent">
+
+            <ImageView
+                android:id="@+id/galleryButtonIconImageView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="@string/gallery_button_description"
+                android:scaleX="0.50"
+                android:scaleY="0.50"
+                app:tint="?attr/colorOnSecondaryContainer" />
+
+            <ImageView
+                android:id="@+id/galleryButtonPreviewImageView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="@string/gallery_button_description"
+                android:scaleType="centerCrop"
+                android:visibility="gone" />
+
+        </FrameLayout>
+
+    </androidx.cardview.widget.CardView>
+
+    <ImageButton
+        android:id="@+id/flipCameraButton"
+        android:layout_width="60dp"
+        android:layout_height="60dp"
+        android:layout_marginEnd="32dp"
+        android:background="@null"
+        android:contentDescription="@string/flip_camera_button_description"
+        android:scaleType="center"
+        android:src="@drawable/ic_flip_camera"
+        app:layout_constraintBottom_toBottomOf="@+id/cameraModeSelectorLayout"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="@+id/cameraModeSelectorLayout" />
+
+    <ImageButton
+        android:id="@+id/videoRecordingStateButton"
+        android:layout_width="32dp"
+        android:layout_height="32dp"
+        android:background="@null"
+        android:contentDescription="@string/video_recording_state_button_description"
+        android:src="@drawable/avd_video_recording_pause"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="@+id/cameraModeSelectorLayout"
+        app:layout_constraintEnd_toEndOf="@+id/flipCameraButton"
+        app:layout_constraintStart_toStartOf="@+id/flipCameraButton"
+        app:layout_constraintTop_toTopOf="@+id/cameraModeSelectorLayout" />
+
     <org.lineageos.aperture.ui.CameraModeSelectorLayout
         android:id="@+id/cameraModeSelectorLayout"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent" />
+        app:layout_constraintEnd_toStartOf="@+id/flipCameraButton"
+        app:layout_constraintStart_toEndOf="@+id/galleryButtonCardView" />
 
     <androidx.camera.view.ScreenFlashView
         android:id="@+id/screenFlashView"
