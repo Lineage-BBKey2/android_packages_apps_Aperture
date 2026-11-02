@@ -1459,8 +1459,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun canRestartCamera() = cameraState == CameraState.IDLE && !countDownView.isVisible
 
     /**
-     * Size photo previews to the selected aspect ratio, so the viewfinder,
-     * its overlays and CameraX focus coordinates use the same bounds.
+     * Size photo previews to the selected ratio and Scan to a 4:3 frame.
+     * Keep the viewfinder, its overlays and CameraX focus coordinates aligned.
      */
     private fun updateViewFinderLayout() {
         val is16By9Photo = cameraMode == CameraMode.PHOTO &&
@@ -1471,8 +1471,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewFinder.updateLayoutParams<ConstraintLayout.LayoutParams> {
             dimensionRatio = when {
                 is16By9Photo -> if (isLandscape) "16:9" else "9:16"
-                cameraMode == CameraMode.PHOTO &&
-                        photoAspectRatio == AspectRatio.RATIO_4_3 -> {
+                cameraMode == CameraMode.QR ||
+                        (cameraMode == CameraMode.PHOTO &&
+                                photoAspectRatio == AspectRatio.RATIO_4_3) -> {
                     if (isLandscape) "4:3" else "3:4"
                 }
                 else -> null
