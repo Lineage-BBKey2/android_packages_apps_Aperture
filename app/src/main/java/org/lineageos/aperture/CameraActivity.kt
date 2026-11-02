@@ -1459,22 +1459,35 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun canRestartCamera() = cameraState == CameraState.IDLE && !countDownView.isVisible
 
     /**
-     * Top-align 4:3 photos by sizing the viewfinder itself, so its overlays
-     * and CameraX focus coordinates continue to use the same bounds.
+     * Size photo previews to the selected aspect ratio, so the viewfinder,
+     * its overlays and CameraX focus coordinates use the same bounds.
      */
     private fun updateViewFinderLayout() {
+        val is16By9Photo = cameraMode == CameraMode.PHOTO &&
+                photoAspectRatio == AspectRatio.RATIO_16_9
+        val isLandscape =
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
         viewFinder.updateLayoutParams<ConstraintLayout.LayoutParams> {
-            dimensionRatio = if (cameraMode == CameraMode.PHOTO &&
-                photoAspectRatio == AspectRatio.RATIO_4_3
-            ) {
-                if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-                    "4:3"
-                } else {
-                    "3:4"
+            dimensionRatio = when {
+                is16By9Photo -> if (isLandscape) "16:9" else "9:16"
+                cameraMode == CameraMode.PHOTO &&
+                        photoAspectRatio == AspectRatio.RATIO_4_3 -> {
+                    if (isLandscape) "4:3" else "3:4"
                 }
-            } else {
-                null
+                else -> null
             }
+        }
+
+        // Apply the shared viewport crop inside the 16:9 frame. FIT_CENTER
+        // can display preview pixels outside the area saved by ImageCapture.
+        val scaleType = if (is16By9Photo) {
+            PreviewView.ScaleType.FILL_CENTER
+        } else {
+            PreviewView.ScaleType.FIT_CENTER
+        }
+        if (viewFinder.scaleType != scaleType) {
+            viewFinder.scaleType = scaleType
         }
     }
 
@@ -1527,6 +1540,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Fallback to FlashMode.OFF if necessary
         if (!camera.supportedFlashModes.contains(flashMode)) {
             changeFlashMode(FlashMode.OFF)
+        }
+
+        // Prefer a matching preview stream for 16:9 photos. Keep preview
+        // resolution limits independent of the high-resolution photo selector.
+        // Reset the override on return to 4:3, video or Scan mode.
+        cameraController.previewResolutionSelector = if (
+            cameraMode == CameraMode.PHOTO && photoAspectRatio == AspectRatio.RATIO_16_9
+        ) {
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    AspectRatioStrategy(
+                        AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO
+                    )
+                )
+                .build()
+        } else {
+            null
         }
 
         // Initialize the use case we want and set its properties
