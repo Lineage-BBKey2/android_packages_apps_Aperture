@@ -9,10 +9,13 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.os.Build
 import android.util.Range
+import android.util.Size
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalZeroShutterLag
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
 import androidx.lifecycle.LiveData
 import org.lineageos.aperture.ext.getSupportedModes
@@ -35,7 +38,10 @@ import org.lineageos.aperture.viewmodels.CameraViewModel
  * Class representing a device camera
  */
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class, ExperimentalZeroShutterLag::class)
-class Camera(cameraInfo: CameraInfo, model: CameraViewModel) : BaseCamera(cameraInfo) {
+class Camera(
+    private val cameraInfo: CameraInfo,
+    model: CameraViewModel
+) : BaseCamera(cameraInfo) {
     override val cameraSelector: CameraSelector = cameraInfo.cameraSelector
 
     val exposureCompensationRange: Range<Int> = cameraInfo.exposureState.exposureCompensationRange
@@ -243,6 +249,13 @@ class Camera(cameraInfo: CameraInfo, model: CameraViewModel) : BaseCamera(camera
             add(FlashMode.SCREEN)
         }
     }
+
+    /**
+     * Return the SDR recording profile size for this camera and quality.
+     * Quality labels alone do not guarantee a particular aspect ratio.
+     */
+    fun getVideoResolution(quality: Quality): Size? =
+        QualitySelector.getResolution(cameraInfo, quality)
 
     fun supportsExtensionMode(extensionMode: Int): Boolean {
         return supportedExtensionModes.contains(extensionMode)
