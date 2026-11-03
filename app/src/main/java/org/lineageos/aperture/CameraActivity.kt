@@ -103,6 +103,7 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import org.lineageos.aperture.camera.Camera
 import org.lineageos.aperture.ext.aspectRatio
 import org.lineageos.aperture.ext.brightScreen
 import org.lineageos.aperture.ext.camera2CameraControl
@@ -1135,31 +1136,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Observe video quality
         viewModel.videoQuality.observe(this) {
-            val videoQuality = it ?: return@observe
-
-            // Update secondary bar buttons
-            videoQualityButton.setCompoundDrawablesWithIntrinsicBounds(
-                0,
-                when (videoQuality) {
-                    Quality.SD -> R.drawable.ic_sd
-                    Quality.HD -> R.drawable.ic_hd
-                    Quality.FHD -> R.drawable.ic_full_hd
-                    Quality.UHD -> R.drawable.ic_4k
-                    else -> throw Exception("Unknown video quality $it")
-                },
-                0,
-                0
-            )
-            videoQualityButton.text = resources.getText(
-                when (videoQuality) {
-                    Quality.SD -> R.string.video_quality_sd
-                    Quality.HD -> R.string.video_quality_hd
-                    Quality.FHD -> R.string.video_quality_fhd
-                    Quality.UHD -> R.string.video_quality_uhd
-                    else -> throw Exception("Unknown video quality $it")
-                }
-            )
-
             updateSecondaryTopBarButtons()
         }
 
@@ -2091,6 +2067,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             val videoQuality = viewModel.videoQuality.value ?: return@runOnUiThread
             val videoRecording = viewModel.videoRecording.value
 
+            if (cameraMode == CameraMode.VIDEO) {
+                updateVideoQualityButton(camera, videoQuality)
+            }
+
             val supportedVideoQualities = camera.supportedVideoQualities
             val videoQualityInfo = supportedVideoQualities[videoQuality]
             val supportedVideoFrameRates = videoQualityInfo?.supportedFrameRates ?: setOf()
@@ -2119,6 +2099,40 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             micButton.isEnabled =
                 cameraState == CameraState.IDLE || videoRecording?.isAudioSourceConfigured == true
         }
+    }
+
+    /**
+     * Quality buckets can contain non-standard device profiles. Update from both
+     * camera and quality changes, since switching lenses can keep the same bucket.
+     */
+    private fun updateVideoQualityButton(camera: Camera, quality: Quality) {
+        val (standardSize, title, icon) = when (quality) {
+            Quality.SD -> Triple(Size(720, 480), R.string.video_quality_sd, R.drawable.ic_sd)
+            Quality.HD -> Triple(Size(1280, 720), R.string.video_quality_hd, R.drawable.ic_hd)
+            Quality.FHD -> Triple(
+                Size(1920, 1080), R.string.video_quality_fhd, R.drawable.ic_full_hd
+            )
+            Quality.UHD -> Triple(Size(3840, 2160), R.string.video_quality_uhd, R.drawable.ic_4k)
+            else -> throw Exception("Unknown video quality $quality")
+        }
+        val size = camera.getVideoResolution(quality)?.takeIf {
+            it.width > 0 && it.height > 0
+        }?.let {
+            Size(maxOf(it.width, it.height), minOf(it.width, it.height))
+        }
+        val customSize = size?.takeUnless {
+            it == standardSize || (quality == Quality.SD && it == Size(640, 480))
+        }
+
+        videoQualityButton.setCompoundDrawablesWithIntrinsicBounds(
+            0, if (customSize != null) R.drawable.ic_aspect_ratio else icon, 0, 0
+        )
+        videoQualityButton.text = customSize?.let {
+            resources.getString(
+                R.string.video_quality_resolution,
+                it.width, it.height
+            )
+        } ?: resources.getText(title)
     }
 
     /**
