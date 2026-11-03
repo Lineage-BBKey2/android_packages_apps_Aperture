@@ -1765,6 +1765,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             return
         }
 
+        // doOnLayout can run while the parent is still laying out its children.
+        // Binding rebuilds the wrap-content lens selector, so let that traversal
+        // finish before adding buttons and requesting another measurement.
+        if (viewFinder.isInLayout) {
+            viewFinder.post { bindCameraController(bindGeneration) }
+            return
+        }
+
         viewFinder.controller = cameraController
 
         // Bind camera controller to lifecycle
