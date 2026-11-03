@@ -32,6 +32,8 @@ import android.os.PowerManager
 import android.os.PowerManager.OnThermalStatusChangedListener
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Rational
+import android.util.Size
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -78,6 +80,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.children
+import androidx.core.view.doOnLayout
 import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
@@ -253,6 +256,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     // Core camera utils
     private lateinit var cameraController: LifecycleCameraController
+    private var cameraBindGeneration = 0
     private lateinit var cameraSoundsUtils: CameraSoundsUtils
     private val sharedPreferences by lazy {
         PreferenceManager.getDefaultSharedPreferences(this)
@@ -304,6 +308,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         get() = videoQualityInfo?.supportedFrameRates ?: setOf()
     private val supportedVideoDynamicRanges: Set<VideoDynamicRange>
         get() = videoQualityInfo?.supportedDynamicRanges ?: setOf()
+    private val videoResolution: Size?
+        get() = if (cameraMode == CameraMode.VIDEO) {
+            viewModel.camera.value?.getVideoResolution(videoQuality)?.takeIf {
+                it.width > 0 && it.height > 0
+            }
+        } else {
+            null
+        }
     private lateinit var videoAudioConfig: AudioConfig
 
     // QR
@@ -1199,7 +1211,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        updateViewFinderLayout()
+        if (viewModel.camera.value != null && canRestartCamera()) {
+            bindCameraUseCases()
+        } else {
+            updateViewFinderLayout()
+        }
     }
 
     override fun onResume() {
@@ -1459,17 +1475,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun canRestartCamera() = cameraState == CameraState.IDLE && !countDownView.isVisible
 
     /**
-     * Size photo previews to the selected ratio and Scan to a 4:3 frame.
+     * Size photo and video previews to their output ratio, and Scan to 4:3.
      * Keep the viewfinder, its overlays and CameraX focus coordinates aligned.
      */
     private fun updateViewFinderLayout() {
+        val videoSize = videoResolution
         val is16By9Photo = cameraMode == CameraMode.PHOTO &&
                 photoAspectRatio == AspectRatio.RATIO_16_9
         val isLandscape =
             resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         viewFinder.updateLayoutParams<ConstraintLayout.LayoutParams> {
+            // Let constraints find the available frame again after changing
+            // mode, quality or orientation. Video may have fixed pixel bounds.
+            width = 0
+            height = 0
             dimensionRatio = when {
+                videoSize != null -> {
+                    val longEdge = maxOf(videoSize.width, videoSize.height)
+                    val shortEdge = minOf(videoSize.width, videoSize.height)
+                    if (isLandscape) "$longEdge:$shortEdge" else "$shortEdge:$longEdge"
+                }
                 is16By9Photo -> if (isLandscape) "16:9" else "9:16"
                 cameraMode == CameraMode.QR ||
                         (cameraMode == CameraMode.PHOTO &&
@@ -1480,9 +1506,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }
 
-        // Apply the shared viewport crop inside the 16:9 frame. FIT_CENTER
-        // can display preview pixels outside the area saved by ImageCapture.
-        val scaleType = if (is16By9Photo) {
+        // Apply the shared viewport crop inside the output-shaped frame.
+        // FIT_CENTER can show preview pixels outside the saved photo or video.
+        val scaleType = if (is16By9Photo || videoSize != null) {
             PreviewView.ScaleType.FILL_CENTER
         } else {
             PreviewView.ScaleType.FIT_CENTER
@@ -1493,9 +1519,40 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     /**
+     * Fit an exact profile ratio inside the frame measured by ConstraintLayout.
+     * A rounded ratio can crop a few recording pixels and force CameraX to add
+     * surface processing, even when the recording stream already has the ratio.
+     */
+    private fun getExactVideoViewFinderSize(): Size? {
+        val videoSize = videoResolution ?: return null
+        val longEdge = maxOf(videoSize.width, videoSize.height)
+        val shortEdge = minOf(videoSize.width, videoSize.height)
+        val ratio = if (
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        ) {
+            Rational(longEdge, shortEdge)
+        } else {
+            Rational(shortEdge, longEdge)
+        }
+
+        // Rational reduces the profile dimensions to the smallest integer pair.
+        val multiple = minOf(
+            viewFinder.width / ratio.numerator,
+            viewFinder.height / ratio.denominator
+        )
+        return if (multiple > 0) {
+            Size(ratio.numerator * multiple, ratio.denominator * multiple)
+        } else {
+            null
+        }
+    }
+
+    /**
      * Rebind cameraProvider use cases
      */
     private fun bindCameraUseCases() {
+        val bindGeneration = ++cameraBindGeneration
+
         // Show blurred preview
         previewBlurView.freeze()
         previewBlurView.isVisible = true
@@ -1503,7 +1560,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Unbind previous use cases
         cameraController.unbind()
 
-        updateViewFinderLayout()
+        // Clear the cached viewport before changing the viewfinder bounds.
+        // Keep the controller detached until the new bounds have been laid out.
+        viewFinder.controller = null
 
         cameraState = CameraState.IDLE
 
@@ -1541,23 +1600,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Fallback to FlashMode.OFF if necessary
         if (!camera.supportedFlashModes.contains(flashMode)) {
             changeFlashMode(FlashMode.OFF)
-        }
-
-        // Prefer a matching preview stream for 16:9 photos. Keep preview
-        // resolution limits independent of the high-resolution photo selector.
-        // Reset the override on return to 4:3, video or Scan mode.
-        cameraController.previewResolutionSelector = if (
-            cameraMode == CameraMode.PHOTO && photoAspectRatio == AspectRatio.RATIO_16_9
-        ) {
-            ResolutionSelector.Builder()
-                .setAspectRatioStrategy(
-                    AspectRatioStrategy(
-                        AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO
-                    )
-                )
-                .build()
-        } else {
-            null
         }
 
         // Initialize the use case we want and set its properties
@@ -1618,6 +1660,36 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }
 
+        // Resolve the camera and quality fallback before sizing the video frame.
+        updateViewFinderLayout()
+
+        // Prefer matching preview streams without requesting recording-sized
+        // buffers (especially for UHD). CameraX only has 4:3 and 16:9 aspect
+        // ratio strategies; other profiles, such as 720x480, use the viewport
+        // crop inside the exact-ratio viewfinder with default stream selection.
+        val videoSize = videoResolution
+        val previewAspectRatio = when {
+            cameraMode == CameraMode.PHOTO &&
+                    photoAspectRatio == AspectRatio.RATIO_16_9 -> AspectRatio.RATIO_16_9
+            videoSize != null -> {
+                val longEdge = maxOf(videoSize.width, videoSize.height).toLong()
+                val shortEdge = minOf(videoSize.width, videoSize.height).toLong()
+                when {
+                    longEdge * 9 == shortEdge * 16 -> AspectRatio.RATIO_16_9
+                    longEdge * 3 == shortEdge * 4 -> AspectRatio.RATIO_4_3
+                    else -> null
+                }
+            }
+            else -> null
+        }
+        cameraController.previewResolutionSelector = previewAspectRatio?.let {
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    AspectRatioStrategy(it, AspectRatioStrategy.FALLBACK_RULE_AUTO)
+                )
+                .build()
+        }
+
         photoCaptureMode = sharedPreferences.photoCaptureMode.takeIf {
             it != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG || camera.supportsZsl
         } ?: ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
@@ -1640,6 +1712,46 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Restore settings that needs a rebind
         cameraController.imageCaptureMode = photoCaptureMode
+
+        // updateLayoutParams requests a future layout. Binding immediately can
+        // create VideoCapture with the previous frame's crop, even though the
+        // preview later redraws at the new ratio. Attach a fresh viewport only
+        // after the requested viewfinder size is available.
+        viewFinder.doOnLayout {
+            if (bindGeneration != cameraBindGeneration || isFinishing || isDestroyed) {
+                return@doOnLayout
+            }
+            val exactSize = getExactVideoViewFinderSize()
+            if (exactSize != null &&
+                (viewFinder.width != exactSize.width || viewFinder.height != exactSize.height)
+            ) {
+                // Request a second layout outside the current layout traversal.
+                // Keep the controller detached until the exact bounds are ready.
+                viewFinder.post {
+                    if (bindGeneration != cameraBindGeneration || isFinishing || isDestroyed) {
+                        return@post
+                    }
+                    viewFinder.updateLayoutParams<ConstraintLayout.LayoutParams> {
+                        width = exactSize.width
+                        height = exactSize.height
+                    }
+                    viewFinder.doOnLayout { bindCameraController(bindGeneration) }
+                }
+            } else {
+                bindCameraController(bindGeneration)
+            }
+        }
+    }
+
+    /**
+     * Finish binding after the viewfinder has supplied its current viewport.
+     */
+    private fun bindCameraController(bindGeneration: Int) {
+        if (bindGeneration != cameraBindGeneration || isFinishing || isDestroyed) {
+            return
+        }
+
+        viewFinder.controller = cameraController
 
         // Bind camera controller to lifecycle
         cameraController.bindToLifecycle(this)
@@ -1726,6 +1838,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Wait for camera to be ready
         lifecycleScope.launch {
             cameraController.initializationFuture.await()
+
+            if (bindGeneration != cameraBindGeneration) {
+                return@launch
+            }
 
             val camera2CameraControl = cameraController.camera2CameraControl ?: run {
                 Log.wtf(LOG_TAG, "Camera2CameraControl not available even with camera ready?")
