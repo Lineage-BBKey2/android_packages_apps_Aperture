@@ -1663,10 +1663,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Resolve the camera and quality fallback before sizing the video frame.
         updateViewFinderLayout()
 
-        // Prefer matching preview streams without requesting recording-sized
-        // buffers (especially for UHD). CameraX only has 4:3 and 16:9 aspect
-        // ratio strategies; other profiles, such as 720x480, use the viewport
-        // crop inside the exact-ratio viewfinder with default stream selection.
+        // Prefer matching preview aspect ratios without requesting large
+        // recording-sized buffers. SD profiles such as 720x480 need a custom
+        // filter because CameraX only has 4:3 and 16:9 aspect ratio strategies.
         val videoSize = videoResolution
         val previewAspectRatio = when {
             cameraMode == CameraMode.PHOTO &&
@@ -1682,12 +1681,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
             else -> null
         }
-        cameraController.previewResolutionSelector = previewAspectRatio?.let {
-            ResolutionSelector.Builder()
-                .setAspectRatioStrategy(
-                    AspectRatioStrategy(it, AspectRatioStrategy.FALLBACK_RULE_AUTO)
-                )
-                .build()
+        cameraController.previewResolutionSelector = when {
+            videoSize != null && videoQuality == Quality.SD && previewAspectRatio == null -> {
+                // A 4:3 preview can narrow the shared sensor viewport and crop
+                // 3:2 video, forcing CameraX surface processing. Prefer the
+                // matching SD stream while retaining the other fallback sizes.
+                ResolutionSelector.Builder()
+                    .setResolutionFilter { supportedSizes, _ ->
+                        supportedSizes.sortedBy { size -> if (size == videoSize) 0 else 1 }
+                    }
+                    .build()
+            }
+            previewAspectRatio != null -> {
+                ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(
+                        AspectRatioStrategy(
+                            previewAspectRatio, AspectRatioStrategy.FALLBACK_RULE_AUTO
+                        )
+                    )
+                    .build()
+            }
+            else -> null
         }
 
         photoCaptureMode = sharedPreferences.photoCaptureMode.takeIf {
