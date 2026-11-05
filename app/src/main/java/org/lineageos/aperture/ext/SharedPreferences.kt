@@ -124,6 +124,14 @@ internal var SharedPreferences.lastMicMode: Boolean
     }
 
 // Photos prefs
+private const val PHOTO_HDR_ENABLED_KEY = "photo_hdr_enabled"
+
+internal var SharedPreferences.photoHdrEnabled: Boolean
+    get() = getBoolean(PHOTO_HDR_ENABLED_KEY, false)
+    set(value) = edit {
+        putBoolean(PHOTO_HDR_ENABLED_KEY, value)
+    }
+
 private const val PHOTO_CAPTURE_MODE_KEY = "photo_capture_mode"
 private const val PHOTO_CAPTURE_MODE_DEFAULT = "minimize_latency"
 private const val ENABLE_ZSL_KEY = "enable_zsl"

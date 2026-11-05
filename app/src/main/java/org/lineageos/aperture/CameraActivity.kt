@@ -19,6 +19,8 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.AnimatedVectorDrawable
 import android.graphics.drawable.ColorDrawable
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.icu.text.DecimalFormat
 import android.location.Location
 import android.location.LocationManager
@@ -97,8 +99,12 @@ import coil3.request.fallback
 import coil3.size.Scale
 import coil3.video.VideoFrameDecoder
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.guava.asDeferred
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -130,6 +136,7 @@ import org.lineageos.aperture.ext.photoCaptureMode
 import org.lineageos.aperture.ext.photoEffect
 import org.lineageos.aperture.ext.photoFfcMirror
 import org.lineageos.aperture.ext.photoFlashMode
+import org.lineageos.aperture.ext.photoHdrEnabled
 import org.lineageos.aperture.ext.previous
 import org.lineageos.aperture.ext.previousPowerOfTwo
 import org.lineageos.aperture.ext.px
@@ -234,6 +241,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val levelerView by lazy { findViewById<LevelerView>(R.id.levelerView) }
     private val mainLayout by lazy { findViewById<ConstraintLayout>(R.id.mainLayout) }
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
+    private val photoHdrButton by lazy { findViewById<ImageButton>(R.id.photoHdrButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
     private val screenFlashView by lazy { findViewById<ScreenFlashView>(R.id.screenFlashView) }
@@ -258,6 +266,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     // Core camera utils
     private lateinit var cameraController: LifecycleCameraController
     private var cameraBindGeneration = 0
+    private var photoHdrEnabled = false
+    private val nativePhotoHdrActive
+        get() = photoHdrEnabled && viewModel.cameraMode.value == CameraMode.PHOTO &&
+                viewModel.camera.value?.supportsNativePhotoHdr == true
+    private var photoRequestReady = false
+    private var cameraRequestPending = false
+    private var cameraRequestJob: Job? = null
     private lateinit var cameraSoundsUtils: CameraSoundsUtils
     private val sharedPreferences by lazy {
         PreferenceManager.getDefaultSharedPreferences(this)
@@ -660,6 +675,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         timerMode = sharedPreferences.timerMode
         photoAspectRatio = sharedPreferences.aspectRatio
         photoEffect = sharedPreferences.photoEffect
+        photoHdrEnabled = sharedPreferences.photoHdrEnabled
         videoQuality = sharedPreferences.videoQuality
         videoFrameRate = sharedPreferences.videoFrameRate
         videoDynamicRange = sharedPreferences.videoDynamicRange
@@ -750,6 +766,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
         flashButton.setOnClickListener { cycleFlashMode(false) }
         flashButton.setOnLongClickListener { cycleFlashMode(true) }
+        photoHdrButton.setOnClickListener { togglePhotoHdr() }
 
         // Attach CameraController to PreviewView
         viewFinder.controller = cameraController
@@ -825,7 +842,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     if ((launchedViaVoiceIntent || assistantIntent?.cameraOpenOnly != null)
                         && assistantIntent?.cameraOpenOnly != true
                     ) {
-                        shutterButton.performClick()
+                        val bindGeneration = cameraBindGeneration
+                        lifecycleScope.launch {
+                            cameraRequestJob?.join()
+                            if (bindGeneration == cameraBindGeneration &&
+                                viewFinder.previewStreamState.value == PreviewView.StreamState.STREAMING &&
+                                (cameraMode != CameraMode.PHOTO || photoRequestReady)
+                            ) {
+                                shutterButton.performClick()
+                            }
+                        }
                     }
                 }
 
@@ -1298,6 +1324,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private fun takePhoto() {
+        if (!photoRequestReady) {
+            Toast.makeText(this, R.string.photo_settings_not_ready, Toast.LENGTH_SHORT).show()
+            return
+        }
         // Bail out if a photo is already being taken
         if (cameraState == CameraState.TAKING_PHOTO) {
             return
@@ -1528,6 +1558,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      */
     private fun bindCameraUseCases() {
         val bindGeneration = ++cameraBindGeneration
+        cameraRequestJob?.cancel()
+        photoRequestReady = false
+        cameraRequestPending = true
 
         // Show blurred preview
         previewBlurView.freeze()
@@ -1680,12 +1713,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             else -> null
         }
 
-        photoCaptureMode = sharedPreferences.photoCaptureMode.takeIf {
+        // Keep the user's capture-mode preference, but do not use ZSL for HDR.
+        photoCaptureMode = if (nativePhotoHdrActive) {
+            ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+        } else sharedPreferences.photoCaptureMode.takeIf {
             it != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG || camera.supportsZsl
         } ?: ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
 
         // Only photo mode supports vendor extensions for now
         val cameraSelector = if (
+            !nativePhotoHdrActive &&
             cameraMode == CameraMode.PHOTO &&
             photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
         ) {
@@ -1833,125 +1870,173 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }
 
-        // Wait for camera to be ready
-        lifecycleScope.launch {
-            cameraController.initializationFuture.await()
+        // Apply one complete option set so HDR cannot replace video/processing controls.
+        cameraRequestJob = lifecycleScope.launch {
+            try {
+                kotlinx.coroutines.withTimeout(10_000) {
+                    // A cancelled rebind must not cancel the shared initialization future.
+                    cameraController.initializationFuture.asDeferred().await()
+                }
+                if (bindGeneration != cameraBindGeneration) {
+                    return@launch
+                }
+                val camera2CameraControl = cameraController.camera2CameraControl
+                    ?: error("Camera2CameraControl is unavailable after binding")
 
-            if (bindGeneration != cameraBindGeneration) {
-                return@launch
-            }
-
-            val camera2CameraControl = cameraController.camera2CameraControl ?: run {
-                Log.wtf(LOG_TAG, "Camera2CameraControl not available even with camera ready?")
-                return@launch
-            }
-
-            // Set Camera2 CaptureRequest options
-            camera2CameraControl.captureRequestOptions = CaptureRequestOptions.Builder()
-                .setFrameRate(
-                    if (cameraMode == CameraMode.VIDEO) {
-                        videoFrameRate
-                    } else {
-                        null
-                    }
-                )
-                .setVideoStabilizationMode(
-                    if (cameraMode == CameraMode.VIDEO &&
-                        sharedPreferences.videoStabilization
-                    ) {
-                        VideoStabilizationMode.getMode(camera)
-                    } else {
-                        VideoStabilizationMode.OFF
-                    }
-                )
-                .setEdgeMode(
-                    sharedPreferences.edgeMode?.takeIf {
-                        camera.supportedEdgeModes.contains(it) && when (cameraMode) {
-                            CameraMode.PHOTO -> photoCaptureMode !=
-                                    ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
-                                    EdgeMode.ALLOWED_MODES_ON_ZSL.contains(it)
-
-                            CameraMode.VIDEO -> EdgeMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
-
-                            CameraMode.QR -> false
+                val requestOptions = CaptureRequestOptions.Builder()
+                    .setFrameRate(
+                        if (cameraMode == CameraMode.VIDEO) {
+                            videoFrameRate
+                        } else {
+                            null
                         }
-                    }
-                )
-                .setNoiseReductionMode(
-                    sharedPreferences.noiseReductionMode?.takeIf {
-                        camera.supportedNoiseReductionModes.contains(it) && when (cameraMode) {
-                            CameraMode.PHOTO -> photoCaptureMode !=
-                                    ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
-                                    NoiseReductionMode.ALLOWED_MODES_ON_ZSL.contains(it)
-
-                            CameraMode.VIDEO ->
-                                NoiseReductionMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
-
-                            CameraMode.QR -> false
+                    )
+                    .setVideoStabilizationMode(
+                        if (cameraMode == CameraMode.VIDEO &&
+                            sharedPreferences.videoStabilization
+                        ) {
+                            VideoStabilizationMode.getMode(camera)
+                        } else {
+                            VideoStabilizationMode.OFF
                         }
-                    }
-                )
-                .setShadingMode(
-                    sharedPreferences.shadingMode?.takeIf {
-                        camera.supportedShadingModes.contains(it) && when (cameraMode) {
-                            CameraMode.PHOTO -> photoCaptureMode !=
-                                    ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
-                                    ShadingMode.ALLOWED_MODES_ON_ZSL.contains(it)
+                    )
+                    .setEdgeMode(
+                        sharedPreferences.edgeMode?.takeUnless { nativePhotoHdrActive }?.takeIf {
+                            camera.supportedEdgeModes.contains(it) && when (cameraMode) {
+                                CameraMode.PHOTO -> photoCaptureMode !=
+                                        ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
+                                        EdgeMode.ALLOWED_MODES_ON_ZSL.contains(it)
 
-                            CameraMode.VIDEO ->
-                                ShadingMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
+                                CameraMode.VIDEO -> EdgeMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
 
-                            CameraMode.QR -> false
+                                CameraMode.QR -> false
+                            }
                         }
-                    }
-                )
-                .setColorCorrectionAberrationMode(
-                    sharedPreferences.colorCorrectionAberrationMode?.takeIf {
-                        camera.supportedColorCorrectionAberrationModes.contains(it) && when (cameraMode) {
-                            CameraMode.PHOTO -> photoCaptureMode !=
-                                    ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
-                                    ColorCorrectionAberrationMode.ALLOWED_MODES_ON_ZSL.contains(
+                    )
+                    .setNoiseReductionMode(
+                        sharedPreferences.noiseReductionMode?.takeUnless { nativePhotoHdrActive }?.takeIf {
+                            camera.supportedNoiseReductionModes.contains(it) && when (cameraMode) {
+                                CameraMode.PHOTO -> photoCaptureMode !=
+                                        ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
+                                        NoiseReductionMode.ALLOWED_MODES_ON_ZSL.contains(it)
+
+                                CameraMode.VIDEO ->
+                                    NoiseReductionMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
+
+                                CameraMode.QR -> false
+                            }
+                        }
+                    )
+                    .setShadingMode(
+                        sharedPreferences.shadingMode?.takeUnless { nativePhotoHdrActive }?.takeIf {
+                            camera.supportedShadingModes.contains(it) && when (cameraMode) {
+                                CameraMode.PHOTO -> photoCaptureMode !=
+                                        ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
+                                        ShadingMode.ALLOWED_MODES_ON_ZSL.contains(it)
+
+                                CameraMode.VIDEO ->
+                                    ShadingMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
+
+                                CameraMode.QR -> false
+                            }
+                        }
+                    )
+                    .setColorCorrectionAberrationMode(
+                        sharedPreferences.colorCorrectionAberrationMode?.takeUnless { nativePhotoHdrActive }?.takeIf {
+                            camera.supportedColorCorrectionAberrationModes.contains(it) && when (cameraMode) {
+                                CameraMode.PHOTO -> photoCaptureMode !=
+                                        ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
+                                        ColorCorrectionAberrationMode.ALLOWED_MODES_ON_ZSL.contains(
+                                            it
+                                        )
+
+                                CameraMode.VIDEO ->
+                                    ColorCorrectionAberrationMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(
                                         it
                                     )
 
-                            CameraMode.VIDEO ->
-                                ColorCorrectionAberrationMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(
-                                    it
-                                )
+                                CameraMode.QR -> false
+                            }
+                        }
+                    )
+                    .setDistortionCorrectionMode(
+                        sharedPreferences.distortionCorrectionMode?.takeUnless { nativePhotoHdrActive }?.takeIf {
+                            camera.supportedDistortionCorrectionModes.contains(it) && when (cameraMode) {
+                                CameraMode.PHOTO -> photoCaptureMode !=
+                                        ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
+                                        DistortionCorrectionMode.ALLOWED_MODES_ON_ZSL.contains(it)
 
-                            CameraMode.QR -> false
+                                CameraMode.VIDEO ->
+                                    DistortionCorrectionMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
+
+                                CameraMode.QR -> false
+                            }
+                        }
+                    )
+                    .setHotPixelMode(
+                        sharedPreferences.hotPixelMode?.takeUnless { nativePhotoHdrActive }?.takeIf {
+                            camera.supportedHotPixelModes.contains(it) && when (cameraMode) {
+                                CameraMode.PHOTO -> photoCaptureMode !=
+                                        ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
+                                        HotPixelMode.ALLOWED_MODES_ON_ZSL.contains(it)
+
+                                CameraMode.VIDEO ->
+                                    HotPixelMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
+
+                                CameraMode.QR -> false
+                            }
+                        }
+                    )
+                    .apply {
+                        // A fresh option set clears HDR overrides on unsupported lenses.
+                        // Leave scene selection to OEM extensions when they are active.
+                        if (camera.supportsNativePhotoHdr &&
+                            (cameraMode != CameraMode.PHOTO || nativePhotoHdrActive ||
+                                    photoEffect == ExtensionMode.NONE)
+                        ) {
+                            setCaptureRequestOption(
+                                CaptureRequest.CONTROL_MODE,
+                                if (nativePhotoHdrActive) CameraMetadata.CONTROL_MODE_USE_SCENE_MODE
+                                else CameraMetadata.CONTROL_MODE_AUTO
+                            )
+                            setCaptureRequestOption(
+                                CaptureRequest.CONTROL_SCENE_MODE,
+                                if (nativePhotoHdrActive) CameraMetadata.CONTROL_SCENE_MODE_HDR
+                                else CameraMetadata.CONTROL_SCENE_MODE_DISABLED
+                            )
                         }
                     }
-                )
-                .setDistortionCorrectionMode(
-                    sharedPreferences.distortionCorrectionMode?.takeIf {
-                        camera.supportedDistortionCorrectionModes.contains(it) && when (cameraMode) {
-                            CameraMode.PHOTO -> photoCaptureMode !=
-                                    ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
-                                    DistortionCorrectionMode.ALLOWED_MODES_ON_ZSL.contains(it)
+                    .build()
 
-                            CameraMode.VIDEO ->
-                                DistortionCorrectionMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
-
-                            CameraMode.QR -> false
-                        }
+                if (cameraMode == CameraMode.PHOTO && camera.supportsNativePhotoHdr &&
+                    (nativePhotoHdrActive || photoEffect == ExtensionMode.NONE)
+                ) {
+                    // Await both ON and OFF so the next JPEG cannot use stale HDR state.
+                    kotlinx.coroutines.withTimeout(10_000) {
+                        camera2CameraControl.setCaptureRequestOptions(requestOptions).await()
                     }
-                )
-                .setHotPixelMode(
-                    sharedPreferences.hotPixelMode?.takeIf {
-                        camera.supportedHotPixelModes.contains(it) && when (cameraMode) {
-                            CameraMode.PHOTO -> photoCaptureMode !=
-                                    ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
-                                    HotPixelMode.ALLOWED_MODES_ON_ZSL.contains(it)
-
-                            CameraMode.VIDEO ->
-                                HotPixelMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
-
-                            CameraMode.QR -> false
-                        }
-                    }
-                )
-                .build()
+                } else {
+                    camera2CameraControl.captureRequestOptions = requestOptions
+                }
+                if (bindGeneration != cameraBindGeneration) {
+                    return@launch
+                }
+                photoRequestReady = cameraMode == CameraMode.PHOTO
+                cameraRequestPending = false
+                updateSecondaryTopBarButtons()
+            } catch (e: Exception) {
+                if (e is CancellationException && e !is TimeoutCancellationException) {
+                    throw e
+                }
+                if (bindGeneration != cameraBindGeneration) {
+                    return@launch
+                }
+                cameraRequestPending = false
+                Log.e(LOG_TAG, "Unable to apply camera request options", e)
+                updateSecondaryTopBarButtons()
+                Toast.makeText(this@CameraActivity, R.string.photo_settings_apply_failed,
+                    Toast.LENGTH_LONG).show()
+            }
         }
 
         // Restore settings that can be set on the fly
@@ -2085,10 +2170,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             // Keep the lens selector's position stable when flash is unavailable.
             flashButton.isInvisible =
                 supportedFlashModes.size == 1 && supportedFlashModes.first() == FlashMode.OFF
-            flashButton.isEnabled =
-                cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO
+            flashButton.isEnabled = !nativePhotoHdrActive &&
+                    (cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO)
+            photoHdrButton.isInvisible = cameraMode != CameraMode.PHOTO ||
+                    !camera.supportsNativePhotoHdr
+            photoHdrButton.isEnabled = cameraMode == CameraMode.PHOTO &&
+                    camera.supportsNativePhotoHdr && cameraState == CameraState.IDLE &&
+                    !cameraRequestPending && !countDownView.isVisible
+            photoHdrButton.isSelected = nativePhotoHdrActive
+            photoHdrButton.setImageResource(
+                if (nativePhotoHdrActive) R.drawable.ic_hdr_on else R.drawable.ic_hdr_off
+            )
+            photoHdrButton.contentDescription = getString(
+                if (nativePhotoHdrActive) R.string.photo_hdr_on else R.string.photo_hdr_off
+            )
             effectButton.isVisible = cameraMode == CameraMode.PHOTO &&
-                    photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
+                    !nativePhotoHdrActive && photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
                     camera.supportedExtensionModes.size > 1
             videoQualityButton.isEnabled =
                 cameraState == CameraState.IDLE && supportedVideoQualities.size > 1
@@ -2151,6 +2248,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             flipCameraButton.isInvisible =
                 cameraMode == CameraMode.QR || cameraState.isRecordingVideo
         }
+    }
+
+    /**
+     * Remember the requested state, applying it only to supported Photo cameras.
+     * Flash, capture-mode and OEM-effect preferences are restored when HDR is off.
+     */
+    private fun togglePhotoHdr() {
+        if (!canRestartCamera() || cameraRequestPending ||
+            cameraMode != CameraMode.PHOTO || !camera.supportsNativePhotoHdr
+        ) {
+            return
+        }
+        photoHdrEnabled = !photoHdrEnabled
+        sharedPreferences.photoHdrEnabled = photoHdrEnabled
+        bindCameraUseCases()
     }
 
     private fun cycleAspectRatio() {
@@ -2261,9 +2373,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      * Set the specified flash mode, saving the value to shared prefs and updating the icon
      */
     private fun changeFlashMode(flashMode: FlashMode) {
-        cameraController.flashMode = flashMode
+        val effectiveFlashMode = if (nativePhotoHdrActive) FlashMode.OFF else flashMode
+        cameraController.flashMode = effectiveFlashMode
 
-        this.flashMode = flashMode
+        this.flashMode = effectiveFlashMode
     }
 
     /**
@@ -2272,6 +2385,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      * @return false if called with an unsupported configuration, true otherwise
      */
     private fun cycleFlashMode(forceTorch: Boolean): Boolean {
+        if (nativePhotoHdrActive) {
+            return false
+        }
         // Long-press is supported only on photo mode and if torch mode is available
         val forceTorchAvailable = cameraMode == CameraMode.PHOTO
                 && camera.supportedFlashModes.contains(FlashMode.TORCH)
@@ -2344,7 +2460,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      * Cycle between supported photo camera effects
      */
     private fun cyclePhotoEffects() {
-        if (!canRestartCamera()) {
+        if (!canRestartCamera() || nativePhotoHdrActive) {
             return
         }
 
@@ -2650,6 +2766,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Rotate secondary bottom bar buttons
         proButton.smoothRotate(compensationValue)
         flashButton.smoothRotate(compensationValue)
+        photoHdrButton.smoothRotate(compensationValue)
 
         // Rotate primary bar buttons
         galleryButtonCardView.smoothRotate(compensationValue)
