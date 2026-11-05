@@ -54,7 +54,13 @@
 
     <string name="settings">SETTINGS</string>
 
+    <!-- Native photo HDR -->
+    <string name="photo_hdr_off">Photo HDR off</string>
+    <string name="photo_hdr_on">Photo HDR on</string>
+
     <!-- Toast messages -->
+    <string name="photo_settings_not_ready">Camera is not ready yet.</string>
+    <string name="photo_settings_apply_failed">Unable to apply camera settings. Try switching cameras.</string>
     <string name="app_permissions_toast">Permissions not granted by the user.</string>
     <string name="camcorder_unsupported_toast">No camera supports video recording.</string>
 

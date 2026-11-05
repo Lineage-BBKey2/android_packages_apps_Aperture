@@ -118,6 +118,14 @@ class Camera(
 
     val supportsZsl = cameraInfo.isZslSupported
 
+    // Native Camera2 scene HDR is independent of OEM CameraX extensions.
+    val supportsNativePhotoHdr = camera2CameraInfo.getCameraCharacteristic(
+        CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES
+    )?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true &&
+            camera2CameraInfo.getCameraCharacteristic(
+                CameraCharacteristics.CONTROL_AVAILABLE_MODES
+            )?.contains(CameraMetadata.CONTROL_MODE_USE_SCENE_MODE) == true
+
     val cameraState: LiveData<androidx.camera.core.CameraState> = cameraInfo.cameraState
 
     val supportedEdgeModes = mutableSetOf<EdgeMode>().apply {
