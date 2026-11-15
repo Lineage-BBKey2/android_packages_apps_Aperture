@@ -55,6 +55,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
+import androidx.camera.core.CameraControl
 import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -87,6 +88,7 @@ import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.Observer
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.preference.PreferenceManager
@@ -108,6 +110,7 @@ import kotlinx.coroutines.guava.asDeferred
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.lineageos.aperture.camera.Camera
 import org.lineageos.aperture.ext.aspectRatio
@@ -212,6 +215,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.reflect.safeCast
 import androidx.camera.core.CameraState as CameraXCameraState
@@ -1256,6 +1260,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     override fun onPause() {
+        // Invalidate posted binds and settings work before CameraX deactivates.
+        cameraBindGeneration++
+        cameraRequestJob?.cancel()
+        cameraRequestJob = null
+        photoRequestReady = false
+        cameraRequestPending = false
+
         // Remove location and location updates
         locationListener.unregister()
 
@@ -1770,6 +1781,81 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
     }
 
+    private fun ensureCurrentCameraRequest(bindGeneration: Int) {
+        if (bindGeneration != cameraBindGeneration || isFinishing || isDestroyed ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            throw CancellationException("Camera binding is no longer active")
+        }
+    }
+
+    private suspend fun awaitBoundCameraOpen(bindGeneration: Int) {
+        ensureCurrentCameraRequest(bindGeneration)
+        val cameraStates = checkNotNull(cameraController.cameraInfo) {
+            "CameraInfo is unavailable after binding"
+        }.cameraState
+
+        // Observe the controller's bound camera, not merely provider initialization.
+        suspendCancellableCoroutine<Unit> { continuation ->
+            lateinit var observer: Observer<CameraXCameraState>
+            observer = Observer { state ->
+                if (!continuation.isActive) {
+                    return@Observer
+                }
+                if (bindGeneration != cameraBindGeneration || isFinishing || isDestroyed) {
+                    cameraStates.removeObserver(observer)
+                    continuation.cancel()
+                } else if (state != null && state.type == CameraXCameraState.Type.OPEN &&
+                    state.error == null
+                ) {
+                    cameraStates.removeObserver(observer)
+                    continuation.resume(Unit)
+                }
+            }
+            cameraStates.observe(this, observer)
+            continuation.invokeOnCancellation {
+                // Timeout cancellation can arrive off the main thread.
+                ContextCompat.getMainExecutor(this).execute {
+                    cameraStates.removeObserver(observer)
+                }
+            }
+        }
+        ensureCurrentCameraRequest(bindGeneration)
+    }
+
+    private suspend fun applyCurrentCameraRequestOptions(
+        bindGeneration: Int,
+        requestOptions: CaptureRequestOptions,
+    ) {
+        repeat(MAX_CAMERA_REQUEST_ATTEMPTS) { attempt ->
+            awaitBoundCameraOpen(bindGeneration)
+            // PreviewView can rebind internally without changing our generation.
+            // Acquire the current control again for every attempt.
+            val control = checkNotNull(cameraController.camera2CameraControl) {
+                "Camera2CameraControl is unavailable after binding"
+            }
+            try {
+                control.setCaptureRequestOptions(requestOptions).await()
+                ensureCurrentCameraRequest(bindGeneration)
+                val state = cameraController.cameraInfo?.cameraState?.value
+                if (cameraController.camera2CameraControl === control &&
+                    state != null && state.type == CameraXCameraState.Type.OPEN && state.error == null
+                ) {
+                    return
+                }
+            } catch (e: CameraControl.OperationCanceledException) {
+                ensureCurrentCameraRequest(bindGeneration)
+                if (attempt == MAX_CAMERA_REQUEST_ATTEMPTS - 1) {
+                    throw e
+                }
+            }
+            check(attempt < MAX_CAMERA_REQUEST_ATTEMPTS - 1) {
+                "Camera binding changed before settings confirmation"
+            }
+            Log.d(LOG_TAG, "Camera control changed; reapplying settings to current binding")
+        }
+    }
+
     /**
      * Finish binding after the viewfinder has supplied its current viewport.
      */
@@ -1793,6 +1879,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Observe camera state
         camera.cameraState.observe(this) { cameraState ->
+            if (bindGeneration != cameraBindGeneration) {
+                return@observe
+            }
             if (cameraState.type == CameraXCameraState.Type.OPEN &&
                     cameraState.error == null) {
                 cameraDisabledToastShown = false
@@ -1877,11 +1966,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     // A cancelled rebind must not cancel the shared initialization future.
                     cameraController.initializationFuture.asDeferred().await()
                 }
-                if (bindGeneration != cameraBindGeneration) {
-                    return@launch
-                }
-                val camera2CameraControl = cameraController.camera2CameraControl
-                    ?: error("Camera2CameraControl is unavailable after binding")
+                ensureCurrentCameraRequest(bindGeneration)
 
                 val requestOptions = CaptureRequestOptions.Builder()
                     .setFrameRate(
@@ -2008,19 +2093,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     }
                     .build()
 
-                if (cameraMode == CameraMode.PHOTO && camera.supportsNativePhotoHdr &&
-                    (nativePhotoHdrActive || photoEffect == ExtensionMode.NONE)
-                ) {
-                    // Await both ON and OFF so the next JPEG cannot use stale HDR state.
-                    kotlinx.coroutines.withTimeout(10_000) {
-                        camera2CameraControl.setCaptureRequestOptions(requestOptions).await()
-                    }
-                } else {
-                    camera2CameraControl.captureRequestOptions = requestOptions
+                // Initialization alone does not mean the bound control is active.
+                // All retries share one deadline; readiness requires an acknowledged update.
+                kotlinx.coroutines.withTimeout(10_000) {
+                    applyCurrentCameraRequestOptions(bindGeneration, requestOptions)
                 }
-                if (bindGeneration != cameraBindGeneration) {
-                    return@launch
-                }
+                ensureCurrentCameraRequest(bindGeneration)
+                Log.d(LOG_TAG, "Camera request options confirmed for current binding")
                 photoRequestReady = cameraMode == CameraMode.PHOTO
                 cameraRequestPending = false
                 updateSecondaryTopBarButtons()
@@ -2028,7 +2107,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 if (e is CancellationException && e !is TimeoutCancellationException) {
                     throw e
                 }
-                if (bindGeneration != cameraBindGeneration) {
+                if (bindGeneration != cameraBindGeneration || isFinishing || isDestroyed ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                ) {
                     return@launch
                 }
                 cameraRequestPending = false
@@ -2987,6 +3068,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     companion object {
         private const val LOG_TAG = "Aperture"
+        private const val MAX_CAMERA_REQUEST_ATTEMPTS = 3
 
         private const val MSG_HIDE_ZOOM_SLIDER = 0
         private const val MSG_HIDE_FOCUS_RING = 1
