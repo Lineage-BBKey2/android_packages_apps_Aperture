@@ -1284,6 +1284,36 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         super.onPause()
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_SPACE || !event.hasNoModifiers() ||
+            !BLACKBERRY_SPACEBAR_ENABLED || capturePreviewLayout.isVisible
+        ) {
+            return super.dispatchKeyEvent(event)
+        }
+
+        // The BlackBerry driver changes the keypad name with the keyboard layout.
+        val keypad = event.device
+        if (keypad?.vendorId != STMPE_KEYPAD_VENDOR_ID || keypad.productId != STMPE_KEYPAD_PRODUCT_ID) {
+            return super.dispatchKeyEvent(event)
+        }
+
+        // Consume the press and release before a focused view can act on Space.
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0 ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+            cameraMode == CameraMode.QR || !shutterButton.isEnabled
+        ) {
+            return true
+        }
+
+        val canStartCapture = canRestartCamera() && !cameraRequestPending &&
+                viewFinder.previewStreamState.value == PreviewView.StreamState.STREAMING
+        val canStopRecording = cameraMode == CameraMode.VIDEO && cameraState.isRecordingVideo
+        if (canStartCapture || canStopRecording) {
+            shutterButton.performClick()
+        }
+        return true
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?) = when (capturePreviewLayout.isVisible) {
         true -> super.onKeyDown(keyCode, event)
         false -> handleHardwareKeyDown(keyCode, event) ?: super.onKeyDown(keyCode, event)
@@ -3070,6 +3100,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         private const val LOG_TAG = "Aperture"
         private const val MAX_CAMERA_REQUEST_ATTEMPTS = 3
 
+        private const val STMPE_KEYPAD_VENDOR_ID = 0x0483
+        private const val STMPE_KEYPAD_PRODUCT_ID = 0x1850
+
         private const val MSG_HIDE_ZOOM_SLIDER = 0
         private const val MSG_HIDE_FOCUS_RING = 1
         private const val MSG_HIDE_EXPOSURE_SLIDER = 2
@@ -3084,6 +3117,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // app expects a photo to be returned inline, rather than providing an output URI.)
         // https://developer.android.com/guide/components/activities/parcelables-and-bundles#sdbp
         private const val SINGLE_CAPTURE_INLINE_MAX_SIDE_LEN_PIXELS = 256
+
+        private val BLACKBERRY_SPACEBAR_ENABLED = Build.DEVICE.lowercase() in
+                setOf("athena", "bbf100", "luna", "bbe100")
 
         private val EXPOSURE_LEVEL_FORMATTER = DecimalFormat("+#;-#")
     }
